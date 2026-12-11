@@ -1159,3 +1159,37 @@ int CPegasusPPBAPower::parseResp(char *pszResp, std::vector<std::string>  &svPar
 
     return PLUGIN_OK;
 }
+
+int CPegasusPPBAPower::setDewHeaterOutput(const int &nDewHeater, const int &nPWM)
+{
+    if(!m_bIsConnected)
+        return ERR_COMMNOLINK;
+    if(nPWM < 0 || nPWM > 255 || (nDewHeater != PWMA && nDewHeater != PWMB))
+        return ERR_CMDFAILED;
+    if(m_globalStatus.bAutoDew)
+        return ERR_CMDFAILED;
+    int nErr = setDewHeaterPWM(nDewHeater, nPWM);
+    if(nErr)
+        return nErr;
+    if(nDewHeater == PWMA) {
+        m_bPWMA_On = (nPWM != 0);
+        if(nPWM)
+            m_nPWMA = nPWM;
+    }
+    else {
+        m_bPWMB_On = (nPWM != 0);
+        if(nPWM)
+            m_nPWMB = nPWM;
+    }
+    return PLUGIN_OK;
+}
+
+int CPegasusPPBAPower::getDewHeaterOutput(const int &nDewHeater)
+{
+    return nDewHeater == PWMA ? m_globalStatus.nDewAPWM : m_globalStatus.nDewBPWM;
+}
+
+float CPegasusPPBAPower::getAmpsDew(const int &nDewHeater)
+{
+    return nDewHeater == PWMA ? m_globalStatus.fAmpsDewA : m_globalStatus.fAmpsDewB;
+}

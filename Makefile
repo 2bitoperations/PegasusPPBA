@@ -3,14 +3,14 @@
 CC = gcc
 CFLAGS = -fPIC -Wall -Wextra -O2 -g -DSB_LINUX_BUILD -I. -I./../../
 CPPFLAGS = -std=c++17 -fPIC -Wall -Wextra -O2 -g -DSB_LINUX_BUILD -I. -I./../../
-LDFLAGS = -shared -lstdc++
+LDFLAGS = -shared -lstdc++ -lpthread -Wl,-Bsymbolic  # bind to OUR classes: other Pegasus X2 plugins also export X2PowerControl (2026-12-11 crash)
 RM = rm -f
 STRIP = strip
 TARGET_LIBFocuser = libPegasusPPBAExtFocuser.so
 TARGET_LIBPower = libPegasusPPBAPower.so
 
-SRCS_Focuser = focuserMain.cpp pegasus_ppbaExtFocuser.cpp x2focuser.cpp x2powercontrol.cpp pegasus_PPBAPower.cpp
-SRCS_Power = powerMain.cpp pegasus_PPBAPower.cpp x2powercontrol.cpp x2focuser.cpp pegasus_ppbaExtFocuser.cpp
+SRCS_Focuser = AlpacaServer.cpp RestServer.cpp focuserMain.cpp pegasus_ppbaExtFocuser.cpp x2focuser.cpp x2powercontrol.cpp pegasus_PPBAPower.cpp
+SRCS_Power = AlpacaServer.cpp RestServer.cpp powerMain.cpp pegasus_PPBAPower.cpp x2powercontrol.cpp x2focuser.cpp pegasus_ppbaExtFocuser.cpp
 
 OBJS_Focuser = $(SRCS_Focuser:.cpp=.o)
 OBJS_Power = $(SRCS_Power:.cpp=.o)

@@ -51,11 +51,18 @@ X2PowerControl::X2PowerControl(const char* pszDisplayName,
             m_pIniUtil->readString(PARENT_KEY, m_IniPortKey[i].c_str(), sLabel.c_str(), portName, 255);
             m_sPortNames.push_back(std::string(portName));
 		}
+        m_bRestEnabled = (m_pIniUtil->readInt(PARENT_KEY, CHILD_KEY_REST_ENABLED, 0) != 0);
+        m_nRestPort = m_pIniUtil->readInt(PARENT_KEY, CHILD_KEY_REST_PORT, REST_DEFAULT_PORT);
+        m_pIniUtil->readString(PARENT_KEY, CHILD_KEY_REST_BIND, "127.0.0.1", portName, 255);
+        m_sRestBind = portName;
+        m_pIniUtil->readString(PARENT_KEY, CHILD_KEY_REST_TOKEN, "", portName, 255);
+        m_sRestToken = portName;
     }
 }
 
 X2PowerControl::~X2PowerControl()
 {
+    m_Rest.stop();   // first: its thread calls into this object
 	//Delete objects used through composition
 	if (GetTheSkyXFacadeForDrivers())
 		delete GetTheSkyXFacadeForDrivers();
@@ -76,20 +83,24 @@ int X2PowerControl::establishLink(void)
     int nErr = SB_OK;
     char szPort[DRIVER_MAX_STRING];
     
-    X2MutexLocker ml(GetMutex());
-    // get serial port device name
-    portNameOnToCharPtr(szPort,DRIVER_MAX_STRING);
-    nErr = m_PowerPorts.Connect(szPort);
-    if(nErr)
-        m_bLinked = false;
-    else
-        m_bLinked = true;
-    
+    {
+        X2MutexLocker ml(GetMutex());
+        // get serial port device name
+        portNameOnToCharPtr(szPort,DRIVER_MAX_STRING);
+        nErr = m_PowerPorts.Connect(szPort);
+        if(nErr)
+            m_bLinked = false;
+        else
+            m_bLinked = true;
+    }
+    if(m_bLinked)
+        startRestServer();   // outside the mutex: a request may be waiting on it
     return nErr;
 }
 
 int X2PowerControl::terminateLink(void)
 {
+    m_Rest.stop();   // before taking the mutex: stop() joins the REST thread, which may hold it
     if(m_bLinked) {
         X2MutexLocker ml(GetMutex());
         m_PowerPorts.Disconnect(m_nInstanceCount);
@@ -186,6 +197,20 @@ int X2PowerControl::queryAbstraction(const char* pszName, void** ppVal)
 #pragma mark - UI binding
 
 int X2PowerControl::execModalSettingsDialog()
+{
+    bool bRestChanged = false;
+    int nErr = execModalSettingsDialogImpl(bRestChanged);
+    // Outside the mutex: a REST request may be waiting for it, and stop() joins the REST thread.
+    if(bRestChanged) {
+        if(m_bLinked)
+            startRestServer();
+        else
+            m_Rest.stop();
+    }
+    return nErr;
+}
+
+int X2PowerControl::execModalSettingsDialogImpl(bool &bRestChanged)
 {
     int nErr = SB_OK;
     X2ModalUIUtil uiutil(this, GetTheSkyXFacadeForDrivers());
@@ -336,14 +361,58 @@ int X2PowerControl::execModalSettingsDialog()
 		dx->setEnabled("radioButton_2",false);
 	}
 
+    dx->setChecked("checkBox_restEnabled", m_bRestEnabled ? 1 : 0);
+    dx->setText("lineEdit_restBind", m_sRestBind.c_str());
+    dx->setPropertyInt("spinBox_restPort", "value", m_nRestPort);
+    dx->setText("lineEdit_restToken", m_sRestToken.c_str());
+    {
+        std::string sStatus;
+        if(m_Rest.running())
+            sStatus = "Running on " + m_sRestBind + ":" + std::to_string(m_Rest.port()) + ". Alpaca switch/0";
+        else if(m_bRestEnabled && !m_sRestError.empty())
+            sStatus = "Not running: " + m_sRestError;
+        else if(m_bRestEnabled)
+            sStatus = "Starts when the power box is connected";
+        else
+            sStatus = "Off";
+        dx->setText("label_restStatus", sStatus.c_str());
+    }
+
     //Display the user interface
     if ((nErr = ui->exec(bPressedOK)))
         return nErr;
 
     //Retreive values from the user interface
     if (bPressedOK) {
-        m_PowerPorts.setOnBootPortOn(QUAD12, dx->isChecked("checkBox_5")==1?true:false);
-        m_PowerPorts.setOnBootPortOn(ADJ, dx->isChecked("checkBox_6")==1?true:false);
+        if(m_bLinked) {
+            m_PowerPorts.setOnBootPortOn(QUAD12, dx->isChecked("checkBox_5")==1?true:false);
+            m_PowerPorts.setOnBootPortOn(ADJ, dx->isChecked("checkBox_6")==1?true:false);
+        }
+        char szBuf[256];
+        bool bEnabled = (dx->isChecked("checkBox_restEnabled") == 1);
+        int nPort = m_nRestPort;
+        dx->propertyInt("spinBox_restPort", "value", nPort);
+        dx->text("lineEdit_restBind", szBuf, sizeof szBuf);
+        std::string sBind(szBuf);
+        dx->text("lineEdit_restToken", szBuf, sizeof szBuf);
+        std::string sToken(szBuf);
+        if(sBind.empty())
+            sBind = "127.0.0.1";
+        if(bEnabled && sToken.size() < 16)
+            sToken = RestServer::randomToken();      // never run without a usable token
+        if(bEnabled != m_bRestEnabled || nPort != m_nRestPort || sBind != m_sRestBind || sToken != m_sRestToken) {
+            m_bRestEnabled = bEnabled;
+            m_nRestPort = nPort;
+            m_sRestBind = sBind;
+            m_sRestToken = sToken;
+            if(m_pIniUtil) {
+                m_pIniUtil->writeInt(PARENT_KEY, CHILD_KEY_REST_ENABLED, m_bRestEnabled ? 1 : 0);
+                m_pIniUtil->writeInt(PARENT_KEY, CHILD_KEY_REST_PORT, m_nRestPort);
+                m_pIniUtil->writeString(PARENT_KEY, CHILD_KEY_REST_BIND, m_sRestBind.c_str());
+                m_pIniUtil->writeString(PARENT_KEY, CHILD_KEY_REST_TOKEN, m_sRestToken.c_str());
+            }
+            bRestChanged = true;
+        }
     }
     return nErr;
 
@@ -365,6 +434,11 @@ void X2PowerControl::uiEvent(X2GUIExchangeInterface* uiex, const char* pszEvent)
     float fAmpsQuad;
     float fAmpsDewA;
     float fAmpsDewB;
+
+    if (!strcmp(pszEvent, "on_pushButton_restNewToken_clicked")) {
+        uiex->setText("lineEdit_restToken", RestServer::randomToken().c_str());
+        return;
+    }
 
     if (!strcmp(pszEvent, "on_timer")) {
         if(m_bLinked) {
@@ -657,4 +731,204 @@ int X2PowerControl::swapResource(MultiConnectionDeviceInterface *pPeer)
     pFocuserPeer->m_pSavedSerX = pTempSerX;
 
     return SB_OK;
+}
+
+#pragma mark - Alpaca API
+// The power box as an ASCOM Alpaca Switch (device 0), ISwitchV3. See ALPACA.md for the switch map.
+// Deliberately read-only: the 12 V quad and adjustable outputs (they power the mount and cameras).
+
+const X2PowerControl::SwitchDef X2PowerControl::kSwitches[] = {
+    {NULL,                 "12 V quad outputs (read-only here)",                 0, 1, 1, false},   // 0
+    {NULL,                 "Adjustable output (read-only here)",                 0, 1, 1, false},   // 1
+    {NULL,                 "Dew heater A PWM (0-255). Needs auto-dew off.",      0, 255, 1, true},  // 2
+    {NULL,                 "Dew heater B PWM (0-255). Needs auto-dew off.",      0, 255, 1, true},  // 3
+    {"Auto-dew",           "PPBA automatic dew control (drives A and B)",        0, 1, 1, true},    // 4
+    {"Dew A current",      "Dew heater A current draw (A)",                      0, 10, 0.01, false},   // 5
+    {"Dew B current",      "Dew heater B current draw (A)",                      0, 10, 0.01, false},   // 6
+    {"Total current",      "Total current draw (A)",                             0, 20, 0.01, false},   // 7
+    {"Input voltage",      "Input voltage (V)",                                  0, 20, 0.01, false},   // 8
+    {"Temperature",        "Ambient temperature (C)",                            -50, 80, 0.01, false}, // 9
+    {"Humidity",           "Relative humidity (%)",                              0, 100, 1, false},     // 10
+    {"Dew point",          "Dew point (C)",                                      -60, 60, 0.01, false}, // 11
+};
+const int X2PowerControl::kNumSwitches = sizeof(kSwitches) / sizeof(kSwitches[0]);
+
+static double nowSeconds()
+{
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+std::string X2PowerControl::switchName(int n)
+{
+    if(n >= 0 && n < 4) {
+        static const char *defaults[] = {"4x12V", "Adjustable output", "Dew Heater A", "Dew Heater B"};
+        return (int)m_sPortNames.size() > n ? m_sPortNames[n] : defaults[n];
+    }
+    return kSwitches[n].name;
+}
+
+int X2PowerControl::refreshSwitches(bool bForce)
+{
+    if(!m_bLinked)
+        return ERR_NOLINK;
+    double t = nowSeconds();
+    if(!bForce && t - m_dLastRefresh < 1.0)
+        return SB_OK;
+    int e1 = m_PowerPorts.getConsolidatedStatus();
+    float fTotal = 0, fQuad = 0, fA = 0, fB = 0;
+    int e2 = m_PowerPorts.getPowerMetric(fTotal, fQuad, fA, fB);
+    if(e1 || e2)
+        return e1 ? e1 : e2;
+    m_dSwitch[0] = m_PowerPorts.getPortOn(QUAD12) ? 1 : 0;
+    m_dSwitch[1] = m_PowerPorts.getPortOn(ADJ) ? 1 : 0;
+    m_dSwitch[2] = m_PowerPorts.getDewHeaterOutput(PWMA);
+    m_dSwitch[3] = m_PowerPorts.getDewHeaterOutput(PWMB);
+    m_dSwitch[4] = m_PowerPorts.isAutoDewOn() ? 1 : 0;
+    m_dSwitch[5] = fA;
+    m_dSwitch[6] = fB;
+    m_dSwitch[7] = fTotal;
+    m_dSwitch[8] = m_PowerPorts.getVoltage();
+    m_dSwitch[9] = m_PowerPorts.getTemp();
+    m_dSwitch[10] = m_PowerPorts.getHumidity();
+    m_dSwitch[11] = m_PowerPorts.getDewPoint();
+    m_dLastRefresh = t;
+    return SB_OK;
+}
+
+std::string PPBASwitch::driverVersion()
+{
+    char b[32];
+    snprintf(b, sizeof b, "%.2f-alpaca", (double)DRIVER_VERSION);
+    return b;
+}
+
+bool PPBASwitch::connected()
+{
+    return m_p->m_bLinked;
+}
+
+Alpaca::Reply PPBASwitch::deviceState()
+{
+    X2MutexLocker ml(m_p->GetMutex());
+    if(m_p->refreshSwitches(false))
+        return Alpaca::Reply::error(Alpaca::NotConnected, "power box not connected in TheSkyX");
+    std::string j = "[";
+    for(int i = 0; i < X2PowerControl::kNumSwitches; i++) {
+        char b[64];
+        snprintf(b, sizeof b, "%.10g", m_p->m_dSwitch[i]);
+        j += Alpaca::Server::stateEntry("GetSwitch" + std::to_string(i),
+                                        m_p->m_dSwitch[i] != X2PowerControl::kSwitches[i].lo ? "true" : "false") + ",";
+        j += Alpaca::Server::stateEntry("GetSwitchValue" + std::to_string(i), b) + ",";
+    }
+    time_t t = time(NULL);
+    char ts[32];
+    strftime(ts, sizeof ts, "%Y-%m-%dT%H:%M:%SZ", gmtime(&t));
+    j += Alpaca::Server::stateEntry("TimeStamp", std::string("\"") + ts + "\"") + "]";
+    return Alpaca::Reply::json(j);
+}
+
+Alpaca::Reply PPBASwitch::member(const std::string &m, bool bPut, const Alpaca::Args &a)
+{
+    using Alpaca::Reply;
+    const int N = X2PowerControl::kNumSwitches;
+    if(!bPut && m == "maxswitch")
+        return Reply::integer(N);
+    static const char *perSwitch[] = {"canwrite", "getswitch", "getswitchdescription", "getswitchname", "getswitchvalue",
+                                      "minswitchvalue", "maxswitchvalue", "switchstep", "canasync", "setswitch",
+                                      "setswitchvalue", "setswitchname", "setasync", "setasyncvalue",
+                                      "statechangecomplete", "cancelasync"};
+    bool bKnown = false;
+    for(const char *p : perSwitch)
+        bKnown |= (m == p);
+    if(!bKnown)
+        return Reply::error(Alpaca::NotImplemented, m + " is not a Switch member");
+    long long id = -1;
+    if(!a.getInt("id", id))
+        return Reply::badRequest("missing or non-integer Id");
+    if(id < 0 || id >= N)
+        return Reply::error(Alpaca::InvalidValue, "Id must be 0.." + std::to_string(N - 1));
+    const X2PowerControl::SwitchDef &d = X2PowerControl::kSwitches[id];
+
+    if(!bPut) {
+        if(m == "canwrite") return Reply::boolean(d.writable);
+        if(m == "canasync") return Reply::boolean(false);
+        if(m == "getswitchdescription") return Reply::string(d.desc);
+        if(m == "minswitchvalue") return Reply::number(d.lo);
+        if(m == "maxswitchvalue") return Reply::number(d.hi);
+        if(m == "switchstep") return Reply::number(d.step);
+        if(m == "statechangecomplete")
+            return Reply::error(Alpaca::NotImplemented, "no asynchronous switches (CanAsync is false)");
+        X2MutexLocker ml(m_p->GetMutex());
+        if(m == "getswitchname") return Reply::string(m_p->switchName((int)id));
+        if(m_p->refreshSwitches(false))
+            return Reply::error(Alpaca::NotConnected, "power box not connected in TheSkyX");
+        if(m == "getswitchvalue") return Reply::number(m_p->m_dSwitch[id]);
+        if(m == "getswitch") return Reply::boolean(m_p->m_dSwitch[id] != d.lo);
+        return Reply::error(Alpaca::NotImplemented, m + " needs PUT");
+    }
+
+    if(m == "setasync" || m == "setasyncvalue" || m == "cancelasync")
+        return Reply::error(Alpaca::NotImplemented, "no asynchronous switches (CanAsync is false)");
+    if(m == "setswitchname")
+        return Reply::error(Alpaca::NotImplemented, "rename circuits in TheSkyX");
+    if(m != "setswitch" && m != "setswitchvalue")
+        return Reply::error(Alpaca::NotImplemented, m + " needs GET");
+    double v = 0;
+    if(m == "setswitch") {
+        bool b;
+        if(!a.getBool("state", b))
+            return Reply::badRequest("missing State (true/false)");
+        v = b ? d.hi : d.lo;
+    }
+    else if(!a.getDouble("value", v))
+        return Reply::badRequest("missing or non-numeric Value");
+    if(!d.writable)
+        return Reply::error(Alpaca::NotImplemented, "switch " + std::to_string(id) + " is read-only");
+    if(v < d.lo || v > d.hi)
+        return Reply::error(Alpaca::InvalidValue, "value must be " + std::to_string((int)d.lo) + ".." + std::to_string((int)d.hi));
+    X2MutexLocker ml(m_p->GetMutex());
+    if(!m_p->m_bLinked)
+        return Reply::error(Alpaca::NotConnected, "power box not connected in TheSkyX");
+    int nErr = SB_OK;
+    if(id == 4) {
+        nErr = m_p->m_PowerPorts.setAutoDewOn(v >= 0.5);
+    }
+    else {   // 2, 3: dew PWM
+        m_p->m_PowerPorts.getConsolidatedStatus();
+        if(m_p->m_PowerPorts.isAutoDewOn())
+            return Reply::error(Alpaca::InvalidOperation, "auto-dew is on (switch 4): turn it off before setting a heater PWM");
+        nErr = m_p->m_PowerPorts.setDewHeaterOutput(id == 2 ? PWMA : PWMB, (int)(v + 0.5));
+    }
+    m_p->m_dLastRefresh = 0;   // next read is fresh
+    if(nErr)
+        return Reply::error(Alpaca::DriverError, "power box refused the command (error " + std::to_string(nErr) + ")");
+    return Reply::ok();
+}
+
+void X2PowerControl::restLog(const std::string &s)
+{
+    if(GetLogger())
+        GetLogger()->out(("[PPBA Alpaca] " + s).c_str());
+    fprintf(stderr, "[PPBA Alpaca] %s\n", s.c_str());
+}
+
+void X2PowerControl::startRestServer()
+{
+    m_Rest.stop();
+    m_sRestError.clear();
+    if(!m_bRestEnabled)
+        return;
+    if(m_sRestToken.size() < 16) {
+        m_sRestError = "no token (set one in the settings dialog)";
+        restLog("not started: " + m_sRestError);
+        return;
+    }
+    Alpaca::ServerInfo info;
+    info.serverName = "TheSkyX Pegasus PPBA";
+    m_sRestError = m_Rest.start(m_sRestBind, m_nRestPort, m_sRestToken, &m_AlpacaDevice, info,
+                                [this](const std::string &s) { restLog(s); });
+    if(m_sRestError.empty())
+        restLog("Alpaca switch/0 on " + m_sRestBind + ":" + std::to_string(m_nRestPort));
+    else
+        restLog("not started: " + m_sRestError);
 }

@@ -146,6 +146,14 @@ public:
     int         setDewHeaterPWM(const int &nDewHeater, const int &nPWM);
     int         getDewHeaterPWM(const int &nDewHeater);
     int         setDewHeaterPWMVal(const int &nDewHeater, const int &nPWM);
+    // Drive a dew output at nPWM (0-255) now, regardless of the remembered level. Refused (ERR_CMDFAILED)
+    // while auto-dew is on: the PPBA would override it. A non-zero value also becomes the remembered level
+    // that TSX's circuit ON restores. (REST API)
+    int         setDewHeaterOutput(const int &nDewHeater, const int &nPWM);
+    int         getDewHeaterOutput(const int &nDewHeater);  // last PWM the PPBA reported (PA), not the remembered level
+    float       getAmpsDew(const int &nDewHeater);           // from the last PC read
+    float       getTotalAmps() { return m_globalStatus.fTotalAmps; }
+    float       getAmpsQuad() { return m_globalStatus.fAmpsQuad; }
 
     int         setAutoDewOn(const bool &bOn);
     bool        isAutoDewOn();
